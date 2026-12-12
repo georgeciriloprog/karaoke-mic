@@ -8,7 +8,7 @@ jobs:
   build:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Instalar XcodeGen
         run: brew install xcodegen
@@ -42,7 +42,7 @@ jobs:
           ls -lh KaraokeMic.ipa
 
       - name: Publicar IPA
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: KaraokeMic-ipa
           path: KaraokeMic.ipa

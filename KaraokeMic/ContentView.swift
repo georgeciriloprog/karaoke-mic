@@ -49,6 +49,10 @@ struct ContentView: View {
                          ? "Saída: caixa Bluetooth"
                          : "Conecte a caixa no Bluetooth do iPhone e toque no ícone ao lado")
                         .font(.caption).foregroundStyle(.secondary)
+                    if audio.isRunning && audio.autoMutedOnPhoneSpeaker {
+                        Text("Voz silenciada no alto-falante do iPhone (evita apito). Conecte a caixa.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
                     Text("Microfone: \(audio.inputName)")
                         .font(.caption).foregroundStyle(.secondary)
                     if audio.isRunning {

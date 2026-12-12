@@ -1,6 +1,12 @@
 import AVFoundation
 import Combine
 
+/// Contador usado só pela thread de áudio (um único tap), por isso não precisa de trava.
+private final class TapCounter: @unchecked Sendable {
+    private var value = 0
+    func next() -> Int { value &+= 1; return value }
+}
+
 /// Motor de áudio: microfone do iPhone -> efeitos (EQ, eco, reverb) -> caixa Bluetooth (A2DP).
 /// Também pode tocar uma música (arquivo) na mesma saída, mixada com a voz.
 ///
@@ -30,7 +36,9 @@ final class KaraokeAudio: ObservableObject {
     /// Tempo do eco em segundos
     @Published var echoTime: Double = 0.22 { didSet { delay?.delayTime = echoTime } }
     @Published var musicVolume: Float = 0.7 { didSet { player?.volume = musicVolume } }
-    @Published var micMuted = false { didSet { micMixer?.outputVolume = micMuted ? 0 : 1 } }
+    @Published var micMuted = false { didSet { applyMicVolume() } }
+    /// true quando a saída é o próprio iPhone: a voz é silenciada para evitar microfonia.
+    @Published private(set) var autoMutedOnPhoneSpeaker = false
     /// Liga o processamento de voz da Apple (cancelamento de eco), ajuda contra microfonia.
     @Published var feedbackReduction = false { didSet { if oldValue != feedbackReduction { restartIfRunning() } } }
 
@@ -46,7 +54,9 @@ final class KaraokeAudio: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var engineConfigObserver: NSObjectProtocol?
     private var wantsRunning = false
-    private var lastEngineStart = Date.distantPast
+    private var pendingRestart: DispatchWorkItem?
+    /// Incrementa a cada play/stop para ignorar callbacks de reproduções antigas.
+    private var songGeneration = 0
 
     init() {
         let nc = NotificationCenter.default
@@ -202,7 +212,6 @@ final class KaraokeAudio: ObservableObject {
         reverb.loadFactoryPreset(.mediumHall)
         reverb.wetDryMix = reverbMix
 
-        micMixer.outputVolume = micMuted ? 0 : 1
         player.volume = musicVolume
 
         // mic -> mixer (mono->estéreo) -> EQ -> eco -> reverb -> saída
@@ -213,8 +222,11 @@ final class KaraokeAudio: ObservableObject {
         engine.connect(reverb, to: engine.mainMixerNode, format: stereo)
         engine.connect(player, to: engine.mainMixerNode, format: songFile?.processingFormat ?? stereo)
 
-        // Medidor de nível da voz.
-        micMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+        // Medidor de nível: lido direto do microfone (funciona mesmo com a voz silenciada).
+        // Atualiza a tela ~15x por segundo para não pesar.
+        let counter = TapCounter()
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            guard counter.next() % 3 == 0 else { return }
             let lvl = KaraokeAudio.rmsLevel(buffer)
             DispatchQueue.main.async { self?.level = lvl }
         }
@@ -225,28 +237,46 @@ final class KaraokeAudio: ObservableObject {
         self.delay = delay
         self.reverb = reverb
         self.player = player
+        applyMicVolume()
 
-        // Se o iOS mudar a rota (ex.: caixa conectou/desconectou), reconstruímos o grafo.
+        // Quando a rota muda (caixa conectou/desconectou), o iOS PARA o motor.
+        // Agrupamos avisos seguidos e só reconstruímos se o motor realmente parou,
+        // o que também evita loops de reinício.
         engineConfigObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
-            // Evita loop: ignora avisos logo após (re)iniciar.
-            if Date().timeIntervalSince(self.lastEngineStart) < 1.0 { return }
-            self.restartIfRunning()
+            self?.scheduleRestartAfterConfigChange()
         }
 
-        lastEngineStart = Date()
         engine.prepare()
         try engine.start()
     }
 
+    private func scheduleRestartAfterConfigChange() {
+        pendingRestart?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.wantsRunning else { return }
+            if self.engine?.isRunning == true { self.refreshRouteInfo(); return }
+            self.restartIfRunning()
+        }
+        pendingRestart = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    /// Volume da voz: silenciada se o usuário pediu ou se a saída é o alto-falante do iPhone.
+    private func applyMicVolume() {
+        micMixer?.outputVolume = (micMuted || autoMutedOnPhoneSpeaker) ? 0 : 1
+    }
+
     private func teardownEngine() {
+        pendingRestart?.cancel()
+        pendingRestart = nil
         if let o = engineConfigObserver {
             NotificationCenter.default.removeObserver(o)
             engineConfigObserver = nil
         }
-        micMixer?.removeTap(onBus: 0)
+        engine?.inputNode.removeTap(onBus: 0)
+        songGeneration += 1
         player?.stop()
         engine?.stop()
         engine = nil; micMixer = nil; eq = nil; delay = nil; reverb = nil; player = nil
@@ -295,15 +325,22 @@ final class KaraokeAudio: ObservableObject {
         guard let file = songFile else { return }
         if !isRunning { start() }
         guard let player, engine?.isRunning == true else { return }
+        songGeneration += 1
         player.stop()
+        let generation = songGeneration
         player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            DispatchQueue.main.async { self?.isPlayingSong = false }
+            DispatchQueue.main.async {
+                // Ignora o aviso de "terminou" de uma reprodução anterior.
+                guard let self, self.songGeneration == generation else { return }
+                self.isPlayingSong = false
+            }
         }
         player.play()
         isPlayingSong = true
     }
 
     func stopSong() {
+        songGeneration += 1
         player?.stop()
         isPlayingSong = false
     }
@@ -317,6 +354,9 @@ final class KaraokeAudio: ObservableObject {
         outputName = out?.portName ?? "—"
         let btTypes: [AVAudioSession.Port] = [.bluetoothA2DP, .bluetoothLE, .bluetoothHFP]
         outputIsBluetooth = out.map { btTypes.contains($0.portType) } ?? false
+        let phonePorts: [AVAudioSession.Port] = [.builtInSpeaker, .builtInReceiver]
+        autoMutedOnPhoneSpeaker = out.map { phonePorts.contains($0.portType) } ?? false
+        applyMicVolume()
         inputName = route.inputs.first?.portName ?? "—"
         let total = s.inputLatency + s.outputLatency + 2 * s.ioBufferDuration
         latencyMs = Int((total * 1000).rounded())
@@ -329,6 +369,8 @@ final class KaraokeAudio: ObservableObject {
         switch type {
         case .began:
             isRunning = false
+            isPlayingSong = false
+            level = 0
         case .ended:
             if wantsRunning { restartIfRunning() }
         @unknown default:

@@ -1,0 +1,48 @@
+name: Build iOS IPA (sem assinatura)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Gerar projeto Xcode
+        run: xcodegen generate
+
+      - name: Versão do Xcode
+        run: xcodebuild -version
+
+      - name: Compilar para iPhone (sem assinatura)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project KaraokeMic.xcodeproj \
+            -scheme KaraokeMic \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Empacotar IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/KaraokeMic.app Payload/
+          zip -qry KaraokeMic.ipa Payload
+          ls -lh KaraokeMic.ipa
+
+      - name: Publicar IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: KaraokeMic-ipa
+          path: KaraokeMic.ipa

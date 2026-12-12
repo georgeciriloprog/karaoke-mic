@@ -1,0 +1,338 @@
+import AVFoundation
+import Combine
+
+/// Motor de áudio: microfone do iPhone -> efeitos (EQ, eco, reverb) -> caixa Bluetooth (A2DP).
+/// Também pode tocar uma música (arquivo) na mesma saída, mixada com a voz.
+///
+/// Observação: a classe NÃO é @MainActor de propósito, porque o tap de áudio roda na
+/// thread de áudio. Tudo que altera @Published é despachado para a main queue.
+final class KaraokeAudio: ObservableObject {
+
+    // MARK: - Estado publicado (UI)
+    @Published private(set) var isRunning = false
+    @Published private(set) var level: Float = 0          // 0...1 nível da voz
+    @Published private(set) var outputName = "—"
+    @Published private(set) var outputIsBluetooth = false
+    @Published private(set) var inputName = "—"
+    @Published private(set) var latencyMs: Int = 0
+    @Published var errorMessage: String?
+
+    @Published private(set) var songName: String?
+    @Published private(set) var isPlayingSong = false
+
+    // MARK: - Controles
+    /// Ganho da voz em dB (-20 ... +18)
+    @Published var voiceGainDb: Float = 6 { didSet { eq?.globalGain = voiceGainDb } }
+    /// Reverb 0 ... 70 (% wet)
+    @Published var reverbMix: Float = 20 { didSet { reverb?.wetDryMix = reverbMix } }
+    /// Eco 0 ... 60 (% wet)
+    @Published var echoMix: Float = 0 { didSet { delay?.wetDryMix = echoMix } }
+    /// Tempo do eco em segundos
+    @Published var echoTime: Double = 0.22 { didSet { delay?.delayTime = echoTime } }
+    @Published var musicVolume: Float = 0.7 { didSet { player?.volume = musicVolume } }
+    @Published var micMuted = false { didSet { micMixer?.outputVolume = micMuted ? 0 : 1 } }
+    /// Liga o processamento de voz da Apple (cancelamento de eco), ajuda contra microfonia.
+    @Published var feedbackReduction = false { didSet { if oldValue != feedbackReduction { restartIfRunning() } } }
+
+    // MARK: - Nós de áudio
+    private var engine: AVAudioEngine?
+    private var micMixer: AVAudioMixerNode?
+    private var eq: AVAudioUnitEQ?
+    private var delay: AVAudioUnitDelay?
+    private var reverb: AVAudioUnitReverb?
+    private var player: AVAudioPlayerNode?
+    private var songFile: AVAudioFile?
+
+    private var observers: [NSObjectProtocol] = []
+    private var engineConfigObserver: NSObjectProtocol?
+    private var wantsRunning = false
+    private var lastEngineStart = Date.distantPast
+
+    init() {
+        let nc = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                        object: session, queue: .main) { [weak self] _ in
+            self?.refreshRouteInfo()
+        })
+        observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification,
+                                        object: session, queue: .main) { [weak self] note in
+            self?.handleInterruption(note)
+        })
+        observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
+                                        object: session, queue: .main) { [weak self] _ in
+            self?.restartIfRunning()
+        })
+        refreshRouteInfo()
+    }
+
+    deinit {
+        for o in observers { NotificationCenter.default.removeObserver(o) }
+        if let o = engineConfigObserver { NotificationCenter.default.removeObserver(o) }
+    }
+
+    // MARK: - Liga / desliga
+
+    func toggle() { isRunning ? stop() : start() }
+
+    func start() {
+        errorMessage = nil
+        let session = AVAudioSession.sharedInstance()
+        switch session.recordPermission {
+        case .granted:
+            startEngine()
+        case .undetermined:
+            session.requestRecordPermission { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted { self?.startEngine() }
+                    else { self?.errorMessage = "Permissão de microfone negada. Ative em Ajustes > Karaoke Mic > Microfone." }
+                }
+            }
+        case .denied:
+            errorMessage = "Permissão de microfone negada. Ative em Ajustes > Karaoke Mic > Microfone."
+        @unknown default:
+            startEngine()
+        }
+    }
+
+    func stop() {
+        wantsRunning = false
+        teardownEngine()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        isRunning = false
+        isPlayingSong = false
+        level = 0
+        refreshRouteInfo()
+    }
+
+    private func startEngine() {
+        wantsRunning = true
+        do {
+            try configureSession()
+            try buildAndStartEngine()
+            isRunning = true
+        } catch {
+            teardownEngine()
+            isRunning = false
+            errorMessage = "Não foi possível iniciar o áudio: \(error.localizedDescription)"
+        }
+        refreshRouteInfo()
+    }
+
+    private func restartIfRunning() {
+        guard wantsRunning else { return }
+        teardownEngine()
+        startEngine()
+    }
+
+    // MARK: - Sessão de áudio
+
+    private func configureSession() throws {
+        let s = AVAudioSession.sharedInstance()
+        // .allowBluetoothA2DP: saída em alta qualidade (A2DP) para a caixa.
+        // NÃO usamos .allowBluetooth (HFP), senão o iOS passa a usar o "modo telefone".
+        // .mixWithOthers: permite tocar a música em outro app (YouTube, Spotify) junto com a voz.
+        // .defaultToSpeaker: sem Bluetooth, sai pelo alto-falante (não pelo auricular).
+        try s.setCategory(.playAndRecord,
+                          mode: .default,
+                          options: [.allowBluetoothA2DP, .mixWithOthers, .defaultToSpeaker])
+        try? s.setPreferredSampleRate(48_000)
+        try? s.setPreferredIOBufferDuration(0.005)   // buffer pequeno = menos atraso
+        try s.setActive(true)
+
+        // Garante que a entrada é o microfone do próprio iPhone.
+        if let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try? s.setPreferredInput(builtIn)
+            // Prefere o microfone inferior/frontal, mais adequado para voz próxima.
+            if let ds = builtIn.dataSources?.first(where: { $0.orientation == .bottom })
+                ?? builtIn.dataSources?.first(where: { $0.orientation == .front }) {
+                try? builtIn.setPreferredDataSource(ds)
+            }
+        }
+    }
+
+    // MARK: - Grafo de áudio
+
+    private func buildAndStartEngine() throws {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+
+        if feedbackReduction {
+            try input.setVoiceProcessingEnabled(true)
+            if #available(iOS 17.0, *) {
+                input.voiceProcessingOtherAudioDuckingConfiguration =
+                    .init(enableAdvancedDucking: false, duckingLevel: .min)
+            }
+            input.isVoiceProcessingAGCEnabled = false
+        }
+
+        let inFormat = input.outputFormat(forBus: 0)
+        guard inFormat.channelCount > 0, inFormat.sampleRate > 0 else {
+            throw NSError(domain: "KaraokeMic", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Microfone indisponível."])
+        }
+        guard let stereo = AVAudioFormat(standardFormatWithSampleRate: inFormat.sampleRate, channels: 2) else {
+            throw NSError(domain: "KaraokeMic", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Formato de áudio inválido."])
+        }
+
+        let micMixer = AVAudioMixerNode()
+        let eq = AVAudioUnitEQ(numberOfBands: 3)
+        let delay = AVAudioUnitDelay()
+        let reverb = AVAudioUnitReverb()
+        let player = AVAudioPlayerNode()
+        [micMixer, eq, delay, reverb, player].forEach { engine.attach($0) }
+
+        // EQ de voz: corta graves (tira "embolado" e ruído de manuseio),
+        // realça presença e dá um pouco de brilho.
+        let low = eq.bands[0]
+        low.filterType = .highPass; low.frequency = 110; low.bypass = false
+        let presence = eq.bands[1]
+        presence.filterType = .parametric; presence.frequency = 3_000
+        presence.bandwidth = 1.0; presence.gain = 3; presence.bypass = false
+        let air = eq.bands[2]
+        air.filterType = .highShelf; air.frequency = 9_000; air.gain = 2; air.bypass = false
+        eq.globalGain = voiceGainDb
+
+        delay.delayTime = echoTime
+        delay.feedback = 35
+        delay.lowPassCutoff = 6_000
+        delay.wetDryMix = echoMix
+
+        reverb.loadFactoryPreset(.mediumHall)
+        reverb.wetDryMix = reverbMix
+
+        micMixer.outputVolume = micMuted ? 0 : 1
+        player.volume = musicVolume
+
+        // mic -> mixer (mono->estéreo) -> EQ -> eco -> reverb -> saída
+        engine.connect(input, to: micMixer, format: inFormat)
+        engine.connect(micMixer, to: eq, format: stereo)
+        engine.connect(eq, to: delay, format: stereo)
+        engine.connect(delay, to: reverb, format: stereo)
+        engine.connect(reverb, to: engine.mainMixerNode, format: stereo)
+        engine.connect(player, to: engine.mainMixerNode, format: songFile?.processingFormat ?? stereo)
+
+        // Medidor de nível da voz.
+        micMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            let lvl = KaraokeAudio.rmsLevel(buffer)
+            DispatchQueue.main.async { self?.level = lvl }
+        }
+
+        self.engine = engine
+        self.micMixer = micMixer
+        self.eq = eq
+        self.delay = delay
+        self.reverb = reverb
+        self.player = player
+
+        // Se o iOS mudar a rota (ex.: caixa conectou/desconectou), reconstruímos o grafo.
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            // Evita loop: ignora avisos logo após (re)iniciar.
+            if Date().timeIntervalSince(self.lastEngineStart) < 1.0 { return }
+            self.restartIfRunning()
+        }
+
+        lastEngineStart = Date()
+        engine.prepare()
+        try engine.start()
+    }
+
+    private func teardownEngine() {
+        if let o = engineConfigObserver {
+            NotificationCenter.default.removeObserver(o)
+            engineConfigObserver = nil
+        }
+        micMixer?.removeTap(onBus: 0)
+        player?.stop()
+        engine?.stop()
+        engine = nil; micMixer = nil; eq = nil; delay = nil; reverb = nil; player = nil
+        isPlayingSong = false
+    }
+
+    static func rmsLevel(_ buffer: AVAudioPCMBuffer) -> Float {
+        guard let data = buffer.floatChannelData, buffer.frameLength > 0 else { return 0 }
+        let n = Int(buffer.frameLength)
+        let ch = data[0]
+        var sum: Float = 0
+        for i in 0..<n { sum += ch[i] * ch[i] }
+        let rms = sqrtf(sum / Float(n))
+        // converte para escala 0...1 a partir de -60 dB
+        let db = 20 * log10f(max(rms, 1e-7))
+        return max(0, min(1, (db + 60) / 60))
+    }
+
+    // MARK: - Música (opcional, tocada dentro do app)
+
+    /// Carrega um arquivo de música escolhido no app Arquivos.
+    func loadSong(from url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            // Copia para a pasta temporária para não depender do acesso ao arquivo original.
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.copyItem(at: url, to: dest)
+            let file = try AVAudioFile(forReading: dest)
+            stopSong()
+            songFile = file
+            songName = url.deletingPathExtension().lastPathComponent
+            if let engine, let player {
+                engine.disconnectNodeOutput(player)
+                engine.connect(player, to: engine.mainMixerNode, format: file.processingFormat)
+            }
+        } catch {
+            errorMessage = "Não consegui abrir a música: \(error.localizedDescription)"
+        }
+    }
+
+    func toggleSong() { isPlayingSong ? stopSong() : playSong() }
+
+    func playSong() {
+        guard let file = songFile else { return }
+        if !isRunning { start() }
+        guard let player, engine?.isRunning == true else { return }
+        player.stop()
+        player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            DispatchQueue.main.async { self?.isPlayingSong = false }
+        }
+        player.play()
+        isPlayingSong = true
+    }
+
+    func stopSong() {
+        player?.stop()
+        isPlayingSong = false
+    }
+
+    // MARK: - Rota / interrupções
+
+    func refreshRouteInfo() {
+        let s = AVAudioSession.sharedInstance()
+        let route = s.currentRoute
+        let out = route.outputs.first
+        outputName = out?.portName ?? "—"
+        let btTypes: [AVAudioSession.Port] = [.bluetoothA2DP, .bluetoothLE, .bluetoothHFP]
+        outputIsBluetooth = out.map { btTypes.contains($0.portType) } ?? false
+        inputName = route.inputs.first?.portName ?? "—"
+        let total = s.inputLatency + s.outputLatency + 2 * s.ioBufferDuration
+        latencyMs = Int((total * 1000).rounded())
+    }
+
+    private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            isRunning = false
+        case .ended:
+            if wantsRunning { restartIfRunning() }
+        @unknown default:
+            break
+        }
+    }
+}

@@ -26,11 +26,27 @@ final class KaraokeAudio: ObservableObject {
     @Published private(set) var songName: String?
     @Published private(set) var isPlayingSong = false
 
+    // MARK: - Anti-microfonia
+    enum MicChoice: String, CaseIterable, Identifiable {
+        case front = "Frente (direcional)"
+        case bottom = "Inferior"
+        case back = "Traseira (direcional)"
+        var id: String { rawValue }
+        var orientation: AVAudioSession.Orientation {
+            switch self { case .front: return .front; case .bottom: return .bottom; case .back: return .back }
+        }
+    }
+    @Published var micChoice: MicChoice = .front { didSet { if oldValue != micChoice { restartIfRunning() } } }
+    @Published private(set) var micDescription = "—"
+    @Published var antiFeedback = true { didSet { applySuppressorSettings() } }
+    @Published private(set) var feedbackCuts = 0
+    @Published private(set) var feedbackAutoGainDb: Float = 0
+
     // MARK: - Controles
     /// Ganho da voz em dB (-20 ... +18)
-    @Published var voiceGainDb: Float = 6 { didSet { eq?.globalGain = voiceGainDb } }
+    @Published var voiceGainDb: Float = 0 { didSet { eq?.globalGain = voiceGainDb } }
     /// Reverb 0 ... 70 (% wet)
-    @Published var reverbMix: Float = 20 { didSet { reverb?.wetDryMix = reverbMix } }
+    @Published var reverbMix: Float = 12 { didSet { reverb?.wetDryMix = reverbMix } }
     /// Eco 0 ... 60 (% wet)
     @Published var echoMix: Float = 0 { didSet { delay?.wetDryMix = echoMix } }
     /// Tempo do eco em segundos
@@ -49,6 +65,9 @@ final class KaraokeAudio: ObservableObject {
     private var delay: AVAudioUnitDelay?
     private var reverb: AVAudioUnitReverb?
     private var player: AVAudioPlayerNode?
+    private var suppressorNode: AVAudioUnitEffect?
+    private var suppressor: FeedbackSuppressor?
+    private var statsTimer: Timer?
     private var songFile: AVAudioFile?
 
     private var observers: [NSObjectProtocol] = []
@@ -150,15 +169,38 @@ final class KaraokeAudio: ObservableObject {
         try? s.setPreferredIOBufferDuration(0.005)   // buffer pequeno = menos atraso
         try s.setActive(true)
 
-        // Garante que a entrada é o microfone do próprio iPhone.
+        // Garante que a entrada é o microfone do próprio iPhone e escolhe qual dos mics usar.
+        // Frente/traseira com padrão CARDIOIDE captam pouco o som que vem do lado oposto:
+        // cante virado para a tela com a traseira do iPhone apontada para a caixa.
+        var desc = "Microfone do iPhone"
         if let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) {
             try? s.setPreferredInput(builtIn)
-            // Prefere o microfone inferior/frontal, mais adequado para voz próxima.
-            if let ds = builtIn.dataSources?.first(where: { $0.orientation == .bottom })
-                ?? builtIn.dataSources?.first(where: { $0.orientation == .front }) {
+            let sources = builtIn.dataSources ?? []
+            if let ds = sources.first(where: { $0.orientation == micChoice.orientation })
+                ?? sources.first(where: { $0.orientation == .bottom }) {
+                var pattern = "omni"
+                if let patterns = ds.supportedPolarPatterns, patterns.contains(.cardioid) {
+                    try? ds.setPreferredPolarPattern(.cardioid)
+                    pattern = "cardioide"
+                }
                 try? builtIn.setPreferredDataSource(ds)
+                desc = "\(ds.dataSourceName) · \(pattern)"
             }
         }
+        micDescription = desc
+    }
+
+    private func applySuppressorSettings() {
+        guard let dsp = suppressor else { return }
+        var st = dsp.settings
+        st.enabled = antiFeedback
+        dsp.settings = st
+    }
+
+    func resetFeedback() {
+        suppressor?.requestReset()
+        feedbackCuts = 0
+        feedbackAutoGainDb = 0
     }
 
     // MARK: - Grafo de áudio
@@ -176,7 +218,7 @@ final class KaraokeAudio: ObservableObject {
             input.isVoiceProcessingAGCEnabled = false
         }
 
-        let inFormat = input.outputFormat(forBus: 0)
+        var inFormat = input.outputFormat(forBus: 0)
         guard inFormat.channelCount > 0, inFormat.sampleRate > 0 else {
             throw NSError(domain: "KaraokeMic", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Microfone indisponível."])
@@ -185,8 +227,16 @@ final class KaraokeAudio: ObservableObject {
             throw NSError(domain: "KaraokeMic", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Formato de áudio inválido."])
         }
+        // Com o cancelamento de eco ligado o iOS pode entregar 3-5 canais; usamos só a voz (mono).
+        if inFormat.channelCount > 2,
+           let mono = AVAudioFormat(standardFormatWithSampleRate: inFormat.sampleRate, channels: 1) {
+            inFormat = mono
+        }
 
         let micMixer = AVAudioMixerNode()
+        let suppressorNode = FeedbackSuppressorUnit.makeNode()
+        engine.attach(suppressorNode)
+        let suppressor = (suppressorNode.auAudioUnit as? FeedbackSuppressorUnit)?.dsp
         let eq = AVAudioUnitEQ(numberOfBands: 3)
         let delay = AVAudioUnitDelay()
         let reverb = AVAudioUnitReverb()
@@ -214,10 +264,11 @@ final class KaraokeAudio: ObservableObject {
 
         player.volume = musicVolume
 
-        // mic -> mixer (mono->estéreo) -> EQ -> eco -> reverb -> saída
+        // mic -> mixer (mono->estéreo) -> EQ -> ANTI-MICROFONIA -> eco -> reverb -> saída
         engine.connect(input, to: micMixer, format: inFormat)
         engine.connect(micMixer, to: eq, format: stereo)
-        engine.connect(eq, to: delay, format: stereo)
+        engine.connect(eq, to: suppressorNode, format: stereo)
+        engine.connect(suppressorNode, to: delay, format: stereo)
         engine.connect(delay, to: reverb, format: stereo)
         engine.connect(reverb, to: engine.mainMixerNode, format: stereo)
         engine.connect(player, to: engine.mainMixerNode, format: songFile?.processingFormat ?? stereo)
@@ -237,7 +288,18 @@ final class KaraokeAudio: ObservableObject {
         self.delay = delay
         self.reverb = reverb
         self.player = player
+        self.suppressorNode = suppressorNode
+        self.suppressor = suppressor
         applyMicVolume()
+        applySuppressorSettings()
+
+        // Atualiza na tela quantos cortes o anti-microfonia fez.
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, let dsp = self.suppressor else { return }
+            if self.feedbackCuts != dsp.activeNotches { self.feedbackCuts = dsp.activeNotches }
+            if self.feedbackAutoGainDb != dsp.autoGainDb { self.feedbackAutoGainDb = dsp.autoGainDb }
+        }
 
         // Quando a rota muda (caixa conectou/desconectou), o iOS PARA o motor.
         // Agrupamos avisos seguidos e só reconstruímos se o motor realmente parou,
@@ -279,7 +341,10 @@ final class KaraokeAudio: ObservableObject {
         songGeneration += 1
         player?.stop()
         engine?.stop()
+        statsTimer?.invalidate()
+        statsTimer = nil
         engine = nil; micMixer = nil; eq = nil; delay = nil; reverb = nil; player = nil
+        suppressorNode = nil; suppressor = nil
         isPlayingSong = false
     }
 

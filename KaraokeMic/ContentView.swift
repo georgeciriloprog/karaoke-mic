@@ -22,6 +22,7 @@ struct ContentView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal)
                     }
+                    feedbackCard
                     effectsCard
                     songCard
                     tipsCard
@@ -104,10 +105,46 @@ struct ContentView: View {
                           range: 0.08...0.6,
                           display: "\(Int(audio.echoTime * 1000)) ms")
                 Toggle("Silenciar microfone", isOn: $audio.micMuted)
+            }
+        }
+    }
+
+    private var feedbackCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: $audio.antiFeedback) {
+                    Label("Anti-microfonia", systemImage: "waveform.badge.minus")
+                        .font(.headline)
+                }
+                if audio.antiFeedback {
+                    HStack {
+                        Text(audio.feedbackCuts == 0
+                             ? "Nenhum apito detectado"
+                             : "Apitos cortados: \(audio.feedbackCuts)")
+                        if audio.feedbackAutoGainDb < 0 {
+                            Text(String(format: "· volume auto %.0f dB", audio.feedbackAutoGainDb))
+                                .foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        Button("Zerar") { audio.resetFeedback() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Picker("Microfone", selection: $audio.micChoice) {
+                    ForEach(KaraokeAudio.MicChoice.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.menu)
+                Text("Em uso: \(audio.micDescription)")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("Para menos apito: cante virado para a TELA, com a TRASEIRA do iPhone apontada para a caixa. Comece com o volume da caixa baixo e vá subindo.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle(isOn: $audio.feedbackReduction) {
                     VStack(alignment: .leading) {
-                        Text("Reduzir microfonia")
-                        Text("Usa o cancelamento de eco do iPhone. Pode deixar a voz menos natural.")
+                        Text("Cancelamento de eco da Apple (extra)")
+                        Text("Use se ainda apitar. Pode deixar a voz menos natural.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -153,8 +190,8 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Dicas").font(.headline)
                 Group {
-                    Text("• Fale perto da parte de baixo do iPhone (onde fica o microfone).")
-                    Text("• Mantenha o iPhone longe e atrás da caixa para evitar microfonia (apito).")
+                    Text("• Cante perto da tela do iPhone (microfone da frente), a 5–10 cm.")
+                    Text("• Deixe o Anti-microfonia ligado. Se apitar, ele corta o apito sozinho em menos de 1 segundo.")
                     Text("• O Bluetooth tem um atraso natural (~0,15–0,25 s). Quanto mais perto da caixa, mais estável.")
                     Text("• O app continua funcionando com a tela bloqueada ou em outro app.")
                 }

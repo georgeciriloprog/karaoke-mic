@@ -3,3 +3,6 @@ build/
 Payload/
 *.ipa
 .DS_Store
+.build/
+.swiftpm/
+__pycache__/

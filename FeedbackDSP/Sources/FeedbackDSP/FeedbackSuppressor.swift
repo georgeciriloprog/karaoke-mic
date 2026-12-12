@@ -243,11 +243,12 @@ public final class FeedbackSuppressor {
             prefix[k + 1] = prefix[k] + db[k]
         }
 
-        let lo = Int(150 * Float(n) / sampleRate)
+        // começa no bin 12 no mínimo (a média dos vizinhos usa k-12)
+        let lo = max(12, Int(150 * Float(n) / sampleRate))
         let hi = Int(10_000 * Float(n) / sampleRate)
         let scanEnd = min(hi * 2, half - 14)
         for k in 0..<half { peakLevel[k] = -200 }
-        if lo >= 13 && scanEnd > lo {
+        if scanEnd > lo {
             for k in lo..<scanEnd {
                 let v = db[k]
                 if v < -60 || v < db[k - 1] || v < db[k + 1] { continue }

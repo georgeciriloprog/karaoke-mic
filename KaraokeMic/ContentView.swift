@@ -14,7 +14,7 @@ struct ContentView: View {
                     micButton
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Microfone (entrada)").font(.caption2).foregroundStyle(.secondary)
-                        LevelMeter(level: audio.level).frame(height: 12)
+                        LevelMeter(level: audio.level, marker: (audio.sensitivityDb + 60) / 60).frame(height: 12)
                         Text("Saindo para a caixa").font(.caption2).foregroundStyle(.secondary)
                         LevelMeter(level: audio.outLevel).frame(height: 12)
                         if audio.isRunning && audio.level > 0.3 && audio.outLevel < 0.05 {
@@ -103,6 +103,10 @@ struct ContentView: View {
         Card {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Voz").font(.headline)
+                SliderRow(title: "Sensibilidade do mic (corte)", value: $audio.sensitivityDb, range: -60...(-15),
+                          display: String(format: "%.0f dB", audio.sensitivityDb))
+                Text("Abaixo da linha branca do medidor o mic fica mudo. Sem cantar, com a música tocando, suba até a barra do mic ficar ANTES da linha. Se cortar sua voz, desça um pouco.")
+                    .font(.caption).foregroundStyle(.secondary)
                 SliderRow(title: "Volume da voz", value: $audio.voiceGainDb, range: -20...18,
                           display: String(format: "%+.0f dB", audio.voiceGainDb))
                 SliderRow(title: "Reverb", value: $audio.reverbMix, range: 0...70,
@@ -244,6 +248,7 @@ struct SliderRow: View {
 
 struct LevelMeter: View {
     let level: Float
+    var marker: Float? = nil
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
@@ -253,6 +258,11 @@ struct LevelMeter: View {
                                          startPoint: .leading, endPoint: .trailing))
                     .frame(width: geo.size.width * CGFloat(level))
                     .animation(.linear(duration: 0.05), value: level)
+                if let m = marker {
+                    Rectangle().fill(Color.white)
+                        .frame(width: 3)
+                        .offset(x: geo.size.width * CGFloat(max(0, min(1, m))) - 1.5)
+                }
             }
         }
     }

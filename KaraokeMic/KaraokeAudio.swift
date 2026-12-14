@@ -55,6 +55,9 @@ final class KaraokeAudio: ObservableObject {
     /// Tempo do eco em segundos
     @Published var echoTime: Double = 0.22 { didSet { delay?.delayTime = echoTime } }
     @Published var musicVolume: Float = 0.7 { didSet { player?.volume = musicVolume } }
+    /// Corte de sensibilidade em dBFS: som do mic abaixo disso (música da caixa, ruído) é cortado.
+    /// -60 = capta tudo; -20 = só voz bem perto e forte.
+    @Published var sensitivityDb: Float = -38 { didSet { applySensitivity() } }
     @Published var micMuted = false { didSet { applyMicVolume() } }
     /// true quando a saída é o próprio iPhone: a voz é silenciada para evitar microfonia.
     @Published private(set) var autoMutedOnPhoneSpeaker = false
@@ -65,6 +68,7 @@ final class KaraokeAudio: ObservableObject {
     private var engine: AVAudioEngine?
     private var micMixer: AVAudioMixerNode?
     private var eq: AVAudioUnitEQ?
+    private var expander: AVAudioUnitEffect?
     private var delay: AVAudioUnitDelay?
     private var reverb: AVAudioUnitReverb?
     private var player: AVAudioPlayerNode?
@@ -251,6 +255,13 @@ final class KaraokeAudio: ObservableObject {
         let suppressorNode: AVAudioUnitEffect? = antiFeedback ? FeedbackSuppressorUnit.makeNode() : nil
         if let suppressorNode { engine.attach(suppressorNode) }
         let suppressor = (suppressorNode?.auAudioUnit as? FeedbackSuppressorUnit)?.dsp
+        // Expansor (gate) da Apple: separa a voz (forte, perto do mic) da música que volta da caixa (fraca).
+        let expander = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+            componentType: kAudioUnitType_Effect,
+            componentSubType: kAudioUnitSubType_DynamicsProcessor,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0, componentFlagsMask: 0))
+        engine.attach(expander)
         let eq = AVAudioUnitEQ(numberOfBands: 3)
         let delay = AVAudioUnitDelay()
         let reverb = AVAudioUnitReverb()
@@ -280,7 +291,8 @@ final class KaraokeAudio: ObservableObject {
 
         // mic -> mixer (mono->estéreo) -> EQ -> ANTI-MICROFONIA -> eco -> reverb -> saída
         engine.connect(input, to: micMixer, format: inFormat)
-        engine.connect(micMixer, to: eq, format: stereo)
+        engine.connect(micMixer, to: expander, format: stereo)
+        engine.connect(expander, to: eq, format: stereo)
         if let suppressorNode {
             engine.connect(eq, to: suppressorNode, format: stereo)
             engine.connect(suppressorNode, to: delay, format: stereo)
@@ -311,6 +323,8 @@ final class KaraokeAudio: ObservableObject {
         self.engine = engine
         self.micMixer = micMixer
         self.eq = eq
+        self.expander = expander
+        applySensitivity()
         self.delay = delay
         self.reverb = reverb
         self.player = player
@@ -369,6 +383,19 @@ final class KaraokeAudio: ObservableObject {
         micMixer?.outputVolume = (micMuted || autoMutedOnPhoneSpeaker) ? 0 : 1
     }
 
+    private func applySensitivity() {
+        guard let au = expander?.audioUnit else { return }
+        func set<I: BinaryInteger>(_ id: I, _ v: Float) {
+            AudioUnitSetParameter(au, AudioUnitParameterID(id), kAudioUnitScope_Global, 0, v, 0)
+        }
+        set(kDynamicsProcessorParam_Threshold, 20)          // sem compressão
+        set(kDynamicsProcessorParam_HeadRoom, 40)
+        set(kDynamicsProcessorParam_ExpansionThreshold, sensitivityDb)
+        set(kDynamicsProcessorParam_ExpansionRatio, 12)     // abaixo do corte: praticamente mudo
+        set(kDynamicsProcessorParam_AttackTime, 0.002)      // abre rápido quando você canta
+        set(kDynamicsProcessorParam_ReleaseTime, 0.25)      // fecha suave no fim da frase
+    }
+
     private func teardownEngine() {
         pendingRestart?.cancel()
         pendingRestart = nil
@@ -384,7 +411,7 @@ final class KaraokeAudio: ObservableObject {
         engine?.stop()
         statsTimer?.invalidate()
         statsTimer = nil
-        engine = nil; micMixer = nil; eq = nil; delay = nil; reverb = nil; player = nil
+        engine = nil; micMixer = nil; eq = nil; expander = nil; delay = nil; reverb = nil; player = nil
         suppressorNode = nil; suppressor = nil
         isPlayingSong = false
     }

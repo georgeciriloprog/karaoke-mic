@@ -40,7 +40,7 @@ struct ContentView: View {
                 .padding(.vertical)
             }
             .background(Color.black.ignoresSafeArea())
-            .navigationTitle("Karaoke Mic")
+            .navigationTitle("Karaoke Mic v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")")
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.audio]) { result in
             if case .success(let url) = result { audio.loadSong(from: url) }
@@ -224,7 +224,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Dicas").font(.headline)
                 Group {
-                    Text("• Cante perto da tela do iPhone (microfone da frente), a 5–10 cm.")
+                    Text("• Cante a uns 5 cm do microfone de BAIXO do iPhone (ao lado do conector). O corte de sensibilidade deixa passar só a voz forte e perto: música da caixa e som ambiente ficam de fora.")
                     Text("• Deixe o Anti-microfonia ligado. Se apitar, ele corta o apito sozinho em menos de 1 segundo.")
                     Text("• O Bluetooth tem um atraso natural (~0,15–0,25 s). Quanto mais perto da caixa, mais estável.")
                     Text("• O app continua funcionando com a tela bloqueada ou em outro app.")

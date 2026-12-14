@@ -75,7 +75,7 @@ final class KaraokeAudio: ObservableObject {
     @Published var musicVolume: Float = 0.7 { didSet { player?.volume = musicVolume } }
     /// Corte de sensibilidade em dBFS: som do mic abaixo disso (música da caixa, ruído) é cortado.
     /// -60 = capta tudo; -20 = só voz bem perto e forte.
-    @Published var sensitivityDb: Float = -38 { didSet { applySensitivity() } }
+    @Published var sensitivityDb: Float = -30 { didSet { applySensitivity() } }
     @Published var micMuted = false { didSet { applyMicVolume() } }
     /// true quando a saída é o próprio iPhone: a voz é silenciada para evitar microfonia.
     @Published private(set) var autoMutedOnPhoneSpeaker = false

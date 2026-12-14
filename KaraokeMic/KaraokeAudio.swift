@@ -39,7 +39,7 @@ final class KaraokeAudio: ObservableObject {
             switch self { case .front: return .front; case .bottom: return .bottom; case .back: return .back }
         }
     }
-    @Published var micChoice: MicChoice = .front { didSet { if oldValue != micChoice { restartIfRunning() } } }
+    @Published var micChoice: MicChoice = .bottom { didSet { if oldValue != micChoice { restartIfRunning() } } }
     @Published private(set) var micDescription = "—"
     @Published var antiFeedback = true { didSet { if oldValue != antiFeedback { restartIfRunning() } } }
     @Published private(set) var feedbackCuts = 0
@@ -85,7 +85,12 @@ final class KaraokeAudio: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification,
                                         object: session, queue: .main) { [weak self] _ in
-            self?.refreshRouteInfo()
+            guard let self else { return }
+            self.refreshRouteInfo()
+            // Se a troca de rota parou o motor, volta sozinho.
+            if self.wantsRunning && self.engine?.isRunning != true {
+                self.scheduleRestartAfterConfigChange()
+            }
         })
         observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification,
                                         object: session, queue: .main) { [weak self] note in
@@ -177,7 +182,10 @@ final class KaraokeAudio: ObservableObject {
         // cante virado para a tela com a traseira do iPhone apontada para a caixa.
         var desc = "Microfone do iPhone"
         if let builtIn = s.availableInputs?.first(where: { $0.portType == .builtInMic }) {
-            try? s.setPreferredInput(builtIn)
+            // Só troca se precisar: cada troca gera uma mudança de rota no iOS.
+            if s.currentRoute.inputs.first?.portType != .builtInMic {
+                try? s.setPreferredInput(builtIn)
+            }
             let sources = builtIn.dataSources ?? []
             if let ds = sources.first(where: { $0.orientation == micChoice.orientation })
                 ?? sources.first(where: { $0.orientation == .bottom }) {
@@ -186,7 +194,9 @@ final class KaraokeAudio: ObservableObject {
                     try? ds.setPreferredPolarPattern(.cardioid)
                     pattern = "cardioide"
                 }
-                try? builtIn.setPreferredDataSource(ds)
+                if builtIn.selectedDataSource?.dataSourceID != ds.dataSourceID {
+                    try? builtIn.setPreferredDataSource(ds)
+                }
                 desc = "\(ds.dataSourceName) · \(pattern)"
             }
         }
@@ -330,15 +340,21 @@ final class KaraokeAudio: ObservableObject {
         try engine.start()
     }
 
+    private var lastRestart = Date.distantPast
+
+    /// Depois de uma mudança de configuração (troca de microfone, caixa conectou etc.) o grafo
+    /// pode ficar mudo mesmo com o motor "rodando". Por isso SEMPRE reconstrói, agrupando
+    /// avisos seguidos e no máximo 1 vez por segundo (evita loop de reinício).
     private func scheduleRestartAfterConfigChange() {
         pendingRestart?.cancel()
+        let wait = max(0.3, 1.0 - Date().timeIntervalSince(lastRestart))
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.wantsRunning else { return }
-            if self.engine?.isRunning == true { self.refreshRouteInfo(); return }
+            self.lastRestart = Date()
             self.restartIfRunning()
         }
         pendingRestart = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     /// Volume da voz: silenciada se o usuário pediu ou se a saída é o alto-falante do iPhone.

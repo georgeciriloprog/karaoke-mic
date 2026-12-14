@@ -12,9 +12,18 @@ struct ContentView: View {
                 VStack(spacing: 20) {
                     routeCard
                     micButton
-                    LevelMeter(level: audio.level)
-                        .frame(height: 14)
-                        .padding(.horizontal)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Microfone (entrada)").font(.caption2).foregroundStyle(.secondary)
+                        LevelMeter(level: audio.level).frame(height: 12)
+                        Text("Saindo para a caixa").font(.caption2).foregroundStyle(.secondary)
+                        LevelMeter(level: audio.outLevel).frame(height: 12)
+                        if audio.isRunning && audio.level > 0.3 && audio.outLevel < 0.05 {
+                            Text("O mic capta mas nada sai: desligue o Anti-microfonia para testar.")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        Text(audio.debugInfo).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal)
                     if let err = audio.errorMessage {
                         Text(err)
                             .font(.footnote)

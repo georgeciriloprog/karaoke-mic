@@ -17,6 +17,9 @@ final class KaraokeAudio: ObservableObject {
     // MARK: - Estado publicado (UI)
     @Published private(set) var isRunning = false
     @Published private(set) var level: Float = 0          // 0...1 nível da voz
+    /// 0...1 nível do que sai para a caixa (voz já processada + música)
+    @Published private(set) var outLevel: Float = 0
+    @Published private(set) var debugInfo = ""
     @Published private(set) var outputName = "—"
     @Published private(set) var outputIsBluetooth = false
     @Published private(set) var inputName = "—"
@@ -38,7 +41,7 @@ final class KaraokeAudio: ObservableObject {
     }
     @Published var micChoice: MicChoice = .front { didSet { if oldValue != micChoice { restartIfRunning() } } }
     @Published private(set) var micDescription = "—"
-    @Published var antiFeedback = true { didSet { applySuppressorSettings() } }
+    @Published var antiFeedback = true { didSet { if oldValue != antiFeedback { restartIfRunning() } } }
     @Published private(set) var feedbackCuts = 0
     @Published private(set) var feedbackAutoGainDb: Float = 0
 
@@ -234,9 +237,10 @@ final class KaraokeAudio: ObservableObject {
         }
 
         let micMixer = AVAudioMixerNode()
-        let suppressorNode = FeedbackSuppressorUnit.makeNode()
-        engine.attach(suppressorNode)
-        let suppressor = (suppressorNode.auAudioUnit as? FeedbackSuppressorUnit)?.dsp
+        // Anti-microfonia desligado = o filtro fica FORA do caminho (teste de volume zero).
+        let suppressorNode: AVAudioUnitEffect? = antiFeedback ? FeedbackSuppressorUnit.makeNode() : nil
+        if let suppressorNode { engine.attach(suppressorNode) }
+        let suppressor = (suppressorNode?.auAudioUnit as? FeedbackSuppressorUnit)?.dsp
         let eq = AVAudioUnitEQ(numberOfBands: 3)
         let delay = AVAudioUnitDelay()
         let reverb = AVAudioUnitReverb()
@@ -267,8 +271,12 @@ final class KaraokeAudio: ObservableObject {
         // mic -> mixer (mono->estéreo) -> EQ -> ANTI-MICROFONIA -> eco -> reverb -> saída
         engine.connect(input, to: micMixer, format: inFormat)
         engine.connect(micMixer, to: eq, format: stereo)
-        engine.connect(eq, to: suppressorNode, format: stereo)
-        engine.connect(suppressorNode, to: delay, format: stereo)
+        if let suppressorNode {
+            engine.connect(eq, to: suppressorNode, format: stereo)
+            engine.connect(suppressorNode, to: delay, format: stereo)
+        } else {
+            engine.connect(eq, to: delay, format: stereo)
+        }
         engine.connect(delay, to: reverb, format: stereo)
         engine.connect(reverb, to: engine.mainMixerNode, format: stereo)
         engine.connect(player, to: engine.mainMixerNode, format: songFile?.processingFormat ?? stereo)
@@ -280,6 +288,14 @@ final class KaraokeAudio: ObservableObject {
             guard counter.next() % 3 == 0 else { return }
             let lvl = KaraokeAudio.rmsLevel(buffer)
             DispatchQueue.main.async { self?.level = lvl }
+        }
+
+        // Medidor do que realmente sai para a caixa.
+        let outCounter = TapCounter()
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            guard outCounter.next() % 3 == 0 else { return }
+            let lvl = KaraokeAudio.rmsLevel(buffer)
+            DispatchQueue.main.async { self?.outLevel = lvl }
         }
 
         self.engine = engine
@@ -338,6 +354,8 @@ final class KaraokeAudio: ObservableObject {
             engineConfigObserver = nil
         }
         engine?.inputNode.removeTap(onBus: 0)
+        engine?.mainMixerNode.removeTap(onBus: 0)
+        outLevel = 0
         songGeneration += 1
         player?.stop()
         engine?.stop()
@@ -425,6 +443,9 @@ final class KaraokeAudio: ObservableObject {
         inputName = route.inputs.first?.portName ?? "—"
         let total = s.inputLatency + s.outputLatency + 2 * s.ioBufferDuration
         latencyMs = Int((total * 1000).rounded())
+        let outType = out?.portType.rawValue ?? "-"
+        let inType = route.inputs.first?.portType.rawValue ?? "-"
+        debugInfo = "saída \(outType) · entrada \(inType) · \(Int(s.sampleRate)) Hz · filtro \(antiFeedback ? "ligado" : "fora")"
     }
 
     private func handleInterruption(_ note: Notification) {

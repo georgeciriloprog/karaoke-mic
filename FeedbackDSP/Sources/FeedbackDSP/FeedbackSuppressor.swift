@@ -206,11 +206,11 @@ public final class FeedbackSuppressor {
         let mag = sqrtf(oscC * oscC + oscS * oscS)
         if mag > 0 { oscC /= mag; oscS /= mag }
 
-        // recuperação lenta do ganho automático: +1 dB a cada 5 s sem apito
+        // recuperação do ganho automático: +1 dB a cada 2 s sem apito
         let sr = Int(sampleRate)
-        if s.autoGainEnabled, sinceDetect > 5 * sr, autoGainDb < 0 {
+        if s.autoGainEnabled, sinceDetect > 2 * sr, autoGainDb < 0 {
             autoGainDb = min(autoGainDb + 1, 0)
-            sinceDetect = 4 * sr
+            sinceDetect = sr
         }
     }
 
@@ -325,7 +325,7 @@ public final class FeedbackSuppressor {
     }
 
     private func lowerAutoGain() {
-        autoGainDb = max(autoGainDb - 3, -18)
+        autoGainDb = max(autoGainDb - 3, -9)
     }
 
     private func addNotch(freq f: Float, autoGain: Bool) {

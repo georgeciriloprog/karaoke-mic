@@ -5,6 +5,8 @@ import Combine
 private final class TapCounter: @unchecked Sendable {
     private var value = 0
     func next() -> Int { value &+= 1; return value }
+    /// Leitura aproximada (só para exibir na tela).
+    var current: Int { value }
 }
 
 /// Motor de áudio: microfone do iPhone -> efeitos (EQ, eco, reverb) -> caixa Bluetooth (A2DP).
@@ -20,6 +22,22 @@ final class KaraokeAudio: ObservableObject {
     /// 0...1 nível do que sai para a caixa (voz já processada + música)
     @Published private(set) var outLevel: Float = 0
     @Published private(set) var debugInfo = ""
+    /// Últimos eventos do áudio, mostrados no painel "Diagnóstico".
+    @Published private(set) var events: [String] = []
+    /// Quantos blocos de áudio o microfone já entregou (se fica em 0, o mic não está chegando).
+    @Published private(set) var micCallbacks = 0
+    private var micCounter: TapCounter?
+    private var lastInputFormat: (Double, UInt32) = (0, 0)
+
+    func log(_ msg: String) {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+        let line = "\(f.string(from: Date())) \(msg)"
+        if Thread.isMainThread { append(line) } else { DispatchQueue.main.async { self.append(line) } }
+    }
+    private func append(_ line: String) {
+        events.append(line)
+        if events.count > 25 { events.removeFirst(events.count - 25) }
+    }
     @Published private(set) var outputName = "—"
     @Published private(set) var outputIsBluetooth = false
     @Published private(set) var inputName = "—"
@@ -91,6 +109,7 @@ final class KaraokeAudio: ObservableObject {
                                         object: session, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.refreshRouteInfo()
+            self.log("rota: \(self.debugInfo)")
             // Se a troca de rota parou o motor, volta sozinho.
             if self.wantsRunning && self.engine?.isRunning != true {
                 self.scheduleRestartAfterConfigChange()
@@ -119,12 +138,14 @@ final class KaraokeAudio: ObservableObject {
     func start() {
         errorMessage = nil
         let session = AVAudioSession.sharedInstance()
+        log("LIGAR: permissão do mic = \(session.recordPermission.rawValue == AVAudioSession.RecordPermission.granted.rawValue ? "ok" : String(describing: session.recordPermission))")
         switch session.recordPermission {
         case .granted:
             startEngine()
         case .undetermined:
             session.requestRecordPermission { [weak self] granted in
                 DispatchQueue.main.async {
+                    self?.log("permissão respondida: \(granted)")
                     if granted { self?.startEngine() }
                     else { self?.errorMessage = "Permissão de microfone negada. Ative em Ajustes > Karaoke Mic > Microfone." }
                 }
@@ -150,12 +171,15 @@ final class KaraokeAudio: ObservableObject {
         wantsRunning = true
         do {
             try configureSession()
+            log("sessão ok: \(Int(AVAudioSession.sharedInstance().sampleRate)) Hz, entrada disponível: \(AVAudioSession.sharedInstance().isInputAvailable)")
             try buildAndStartEngine()
             isRunning = true
+            log("motor LIGADO (rodando: \(engine?.isRunning == true))")
         } catch {
             teardownEngine()
             isRunning = false
             errorMessage = "Não foi possível iniciar o áudio: \(error.localizedDescription)"
+            log("ERRO ao ligar: \(error.localizedDescription)")
         }
         refreshRouteInfo()
     }
@@ -236,6 +260,8 @@ final class KaraokeAudio: ObservableObject {
         }
 
         var inFormat = input.outputFormat(forBus: 0)
+        lastInputFormat = (inFormat.sampleRate, inFormat.channelCount)
+        log("formato do mic: \(Int(inFormat.sampleRate)) Hz, \(inFormat.channelCount) canal(is)")
         guard inFormat.channelCount > 0, inFormat.sampleRate > 0 else {
             throw NSError(domain: "KaraokeMic", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Microfone indisponível."])
@@ -306,6 +332,7 @@ final class KaraokeAudio: ObservableObject {
         // Medidor de nível: lido direto do microfone (funciona mesmo com a voz silenciada).
         // Atualiza a tela ~15x por segundo para não pesar.
         let counter = TapCounter()
+        micCounter = counter
         input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             guard counter.next() % 3 == 0 else { return }
             let lvl = KaraokeAudio.rmsLevel(buffer)
@@ -340,6 +367,10 @@ final class KaraokeAudio: ObservableObject {
             if self.feedbackCuts != dsp.activeNotches { self.feedbackCuts = dsp.activeNotches }
             if self.feedbackAutoGainDb != dsp.autoGainDb { self.feedbackAutoGainDb = dsp.autoGainDb }
         }
+        RunLoop.main.add(Timer(timeInterval: 0.5, repeats: true) { [weak self] t in
+            guard let self, let c = self.micCounter else { t.invalidate(); return }
+            self.micCallbacks = c.current
+        }, forMode: .common)
 
         // Quando a rota muda (caixa conectou/desconectou), o iOS PARA o motor.
         // Agrupamos avisos seguidos e só reconstruímos se o motor realmente parou,
@@ -347,6 +378,7 @@ final class KaraokeAudio: ObservableObject {
         engineConfigObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
+            self?.log("aviso: configuração do áudio mudou")
             self?.scheduleRestartAfterConfigChange()
         }
 
@@ -365,6 +397,16 @@ final class KaraokeAudio: ObservableObject {
         let wait = max(0.3, 1.0 - Date().timeIntervalSince(lastRestart))
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.wantsRunning else { return }
+            if let engine = self.engine, engine.isRunning {
+                let f = engine.inputNode.outputFormat(forBus: 0)
+                if f.sampleRate == self.lastInputFormat.0 && f.channelCount == self.lastInputFormat.1 {
+                    self.log("mudança de config, motor segue rodando: sem reinício")
+                    self.refreshRouteInfo(); return
+                }
+                self.log("formato do mic mudou: reconstruindo")
+            } else {
+                self.log("motor parou após mudança: reiniciando")
+            }
             let now = Date()
             self.recentRestarts = self.recentRestarts.filter { now.timeIntervalSince($0) < 10 } + [now]
             // Mais de 5 em 10 s = o próprio reinício está gerando avisos: só reinicia se parou.
@@ -403,6 +445,7 @@ final class KaraokeAudio: ObservableObject {
             NotificationCenter.default.removeObserver(o)
             engineConfigObserver = nil
         }
+        micCounter = nil
         engine?.inputNode.removeTap(onBus: 0)
         engine?.mainMixerNode.removeTap(onBus: 0)
         outLevel = 0
@@ -502,6 +545,7 @@ final class KaraokeAudio: ObservableObject {
         guard let info = note.userInfo,
               let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        log("interrupção: \(type == .began ? "começou" : "terminou")")
         switch type {
         case .began:
             isRunning = false

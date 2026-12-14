@@ -34,6 +34,7 @@ struct ContentView: View {
                     feedbackCard
                     effectsCard
                     songCard
+                    diagnosticsCard
                     tipsCard
                 }
                 .padding(.vertical)
@@ -194,6 +195,26 @@ struct ContentView: View {
                 }
                 SliderRow(title: "Volume da música", value: $audio.musicVolume, range: 0...1,
                           display: "\(Int(audio.musicVolume * 100))%")
+            }
+        }
+    }
+
+    private var diagnosticsCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Diagnóstico").font(.headline)
+                    Spacer()
+                    Button("Copiar") {
+                        UIPasteboard.general.string = (["mic: \(audio.micCallbacks) blocos", audio.debugInfo] + audio.events).joined(separator: "\n")
+                    }
+                    .buttonStyle(.bordered).controlSize(.small)
+                }
+                Text("Blocos recebidos do mic: \(audio.micCallbacks)\(audio.isRunning && audio.micCallbacks == 0 ? "  ← o mic não está chegando" : "")")
+                    .font(.caption).foregroundStyle(audio.isRunning && audio.micCallbacks == 0 ? .orange : .secondary)
+                ForEach(Array(audio.events.reversed().enumerated()), id: \.offset) { _, line in
+                    Text(line).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                }
             }
         }
     }

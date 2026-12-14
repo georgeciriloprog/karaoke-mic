@@ -3,10 +3,14 @@ name: Build iOS IPA (sem assinatura)
 on:
   push:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Mac runner
+        default: macos-15
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v5
 

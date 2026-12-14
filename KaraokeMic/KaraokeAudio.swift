@@ -75,7 +75,17 @@ final class KaraokeAudio: ObservableObject {
     @Published var musicVolume: Float = 0.7 { didSet { player?.volume = musicVolume } }
     /// Corte de sensibilidade em dBFS: som do mic abaixo disso (música da caixa, ruído) é cortado.
     /// -60 = capta tudo; -20 = só voz bem perto e forte.
-    @Published var sensitivityDb: Float = -30 { didSet { applySensitivity() } }
+    @Published var sensitivityDb: Float = -30 { didSet { if !autoCut { cutThresholdDb = sensitivityDb; applySensitivity() } } }
+    /// Corte automático: a "régua base" é o som ambiente (música da caixa); o mic só abre acima dela.
+    @Published var autoCut = true { didSet { cutThresholdDb = autoCut ? tracker.thresholdDb : sensitivityDb; applySensitivity() } }
+    /// Quantos dB a voz precisa ficar acima do ambiente para passar.
+    @Published var cutMarginDb: Float = 12 { didSet { tracker.marginDb = cutMarginDb } }
+    /// Corte em uso agora (dBFS) — é a linha branca do medidor.
+    @Published private(set) var cutThresholdDb: Float = -30
+    private var tracker = BaselineTracker(marginDb: 12)
+    private var lastLevelTime = Date()
+    /// Modo de microfone do iOS (Padrão / Isolamento de Voz / Amplo).
+    @Published private(set) var appleMicMode = "—"
     @Published var micMuted = false { didSet { applyMicVolume() } }
     /// true quando a saída é o próprio iPhone: a voz é silenciada para evitar microfonia.
     @Published private(set) var autoMutedOnPhoneSpeaker = false
@@ -169,11 +179,14 @@ final class KaraokeAudio: ObservableObject {
 
     private func startEngine() {
         wantsRunning = true
+        tracker.reset()
+        lastLevelTime = Date()
         do {
             try configureSession()
             log("sessão ok: \(Int(AVAudioSession.sharedInstance().sampleRate)) Hz, entrada disponível: \(AVAudioSession.sharedInstance().isInputAvailable)")
             try buildAndStartEngine()
             isRunning = true
+            refreshAppleMicMode()
             log("motor LIGADO (rodando: \(engine?.isRunning == true))")
         } catch {
             teardownEngine()
@@ -336,7 +349,7 @@ final class KaraokeAudio: ObservableObject {
         input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             guard counter.next() % 3 == 0 else { return }
             let lvl = KaraokeAudio.rmsLevel(buffer)
-            DispatchQueue.main.async { self?.level = lvl }
+            DispatchQueue.main.async { self?.level = lvl; self?.updateAutoCut(levelDb: lvl * 60 - 60) }
         }
 
         // Medidor do que realmente sai para a caixa.
@@ -370,6 +383,7 @@ final class KaraokeAudio: ObservableObject {
         RunLoop.main.add(Timer(timeInterval: 0.5, repeats: true) { [weak self] t in
             guard let self, let c = self.micCounter else { t.invalidate(); return }
             self.micCallbacks = c.current
+            self.refreshAppleMicMode()
         }, forMode: .common)
 
         // Quando a rota muda (caixa conectou/desconectou), o iOS PARA o motor.
@@ -425,6 +439,36 @@ final class KaraokeAudio: ObservableObject {
         micMixer?.outputVolume = (micMuted || autoMutedOnPhoneSpeaker) ? 0 : 1
     }
 
+    private func updateAutoCut(levelDb: Float) {
+        let now = Date()
+        let dt = Float(min(now.timeIntervalSince(lastLevelTime), 0.5))
+        lastLevelTime = now
+        tracker.update(levelDb: levelDb, dt: dt)
+        guard autoCut else { return }
+        let thr = tracker.thresholdDb
+        if abs(thr - cutThresholdDb) >= 0.5 { cutThresholdDb = thr; applySensitivity() }
+    }
+
+    /// Abre o seletor de modo do microfone da Apple (Isolamento de Voz). Só aparece com o
+    /// processamento de voz da Apple ligado, por isso liga ele antes.
+    func openAppleMicModes() {
+        if !feedbackReduction { feedbackReduction = true }
+        if !isRunning { start() }
+        log("abrindo modos de microfone da Apple")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+        }
+    }
+
+    func refreshAppleMicMode() {
+        switch AVCaptureDevice.activeMicrophoneMode {
+        case .standard: appleMicMode = "Padrão"
+        case .voiceIsolation: appleMicMode = "Isolamento de Voz"
+        case .wideSpectrum: appleMicMode = "Amplo"
+        @unknown default: appleMicMode = "—"
+        }
+    }
+
     private func applySensitivity() {
         guard let au = expander?.audioUnit else { return }
         func set<I: BinaryInteger>(_ id: I, _ v: Float) {
@@ -432,7 +476,7 @@ final class KaraokeAudio: ObservableObject {
         }
         set(kDynamicsProcessorParam_Threshold, 20)          // sem compressão
         set(kDynamicsProcessorParam_HeadRoom, 40)
-        set(kDynamicsProcessorParam_ExpansionThreshold, sensitivityDb)
+        set(kDynamicsProcessorParam_ExpansionThreshold, cutThresholdDb)
         set(kDynamicsProcessorParam_ExpansionRatio, 12)     // abaixo do corte: praticamente mudo
         set(kDynamicsProcessorParam_AttackTime, 0.002)      // abre rápido quando você canta
         set(kDynamicsProcessorParam_ReleaseTime, 0.25)      // fecha suave no fim da frase

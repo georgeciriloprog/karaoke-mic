@@ -15,8 +15,8 @@ targets:
       path: KaraokeMic/Info.plist
       properties:
         CFBundleDisplayName: Karaoke Mic
-        CFBundleShortVersionString: "1.4"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "1.5"
+        CFBundleVersion: "6"
         NSMicrophoneUsageDescription: O microfone do iPhone é usado para enviar sua voz para a caixa de som Bluetooth (karaokê).
         UIBackgroundModes:
           - audio
@@ -30,7 +30,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.karaokemic.app
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "1.4"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "1.5"
+        CURRENT_PROJECT_VERSION: "6"
         ENABLE_BITCODE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

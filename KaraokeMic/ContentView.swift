@@ -14,7 +14,7 @@ struct ContentView: View {
                     micButton
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Microfone (entrada)").font(.caption2).foregroundStyle(.secondary)
-                        LevelMeter(level: audio.level, marker: (audio.sensitivityDb + 60) / 60).frame(height: 12)
+                        LevelMeter(level: audio.level, marker: (audio.cutThresholdDb + 60) / 60).frame(height: 12)
                         Text("Saindo para a caixa").font(.caption2).foregroundStyle(.secondary)
                         LevelMeter(level: audio.outLevel).frame(height: 12)
                         if audio.isRunning && audio.level > 0.3 && audio.outLevel < 0.05 {
@@ -104,9 +104,17 @@ struct ContentView: View {
         Card {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Voz").font(.headline)
-                SliderRow(title: "Sensibilidade do mic (corte)", value: $audio.sensitivityDb, range: -60...(-15),
-                          display: String(format: "%.0f dB", audio.sensitivityDb))
-                Text("Abaixo da linha branca do medidor o mic fica mudo. Sem cantar, com a música tocando, suba até a barra do mic ficar ANTES da linha. Se cortar sua voz, desça um pouco.")
+                Toggle("Corte automático (régua = som ambiente)", isOn: $audio.autoCut)
+                if audio.autoCut {
+                    SliderRow(title: "Voz acima do ambiente", value: $audio.cutMarginDb, range: 6...25,
+                              display: String(format: "+%.0f dB", audio.cutMarginDb))
+                    Text("A linha branca segue sozinha o som da caixa/ambiente. Só passa o que ficar acima dela: sua voz a ~5 cm do mic. Se a música ainda entrar, aumente; se cortar sua voz, diminua.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    SliderRow(title: "Corte manual", value: $audio.sensitivityDb, range: -60...(-15),
+                              display: String(format: "%.0f dB", audio.sensitivityDb))
+                }
+                Text(String(format: "Corte agora: %.0f dB", audio.cutThresholdDb))
                     .font(.caption).foregroundStyle(.secondary)
                 SliderRow(title: "Volume da voz", value: $audio.voiceGainDb, range: -20...18,
                           display: String(format: "%+.0f dB", audio.voiceGainDb))
@@ -154,6 +162,14 @@ struct ContentView: View {
                 Text("Em uso: \(audio.micDescription)")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("Para menos apito: cante virado para a TELA, com a TRASEIRA do iPhone apontada para a caixa. Comece com o volume da caixa baixo e vá subindo.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    audio.openAppleMicModes()
+                } label: {
+                    Label("Isolamento de Voz da Apple", systemImage: "person.wave.2")
+                }
+                .buttonStyle(.borderedProminent)
+                Text("Abre o controle de microfone do iPhone: escolha \"Isolamento de Voz\" para a Apple tirar música e ruído e deixar só a sua voz. Modo atual: \(audio.appleMicMode)")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle(isOn: $audio.feedbackReduction) {
                     VStack(alignment: .leading) {

@@ -341,6 +341,7 @@ final class KaraokeAudio: ObservableObject {
     }
 
     private var lastRestart = Date.distantPast
+    private var recentRestarts: [Date] = []
 
     /// Depois de uma mudança de configuração (troca de microfone, caixa conectou etc.) o grafo
     /// pode ficar mudo mesmo com o motor "rodando". Por isso SEMPRE reconstrói, agrupando
@@ -350,7 +351,13 @@ final class KaraokeAudio: ObservableObject {
         let wait = max(0.3, 1.0 - Date().timeIntervalSince(lastRestart))
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.wantsRunning else { return }
-            self.lastRestart = Date()
+            let now = Date()
+            self.recentRestarts = self.recentRestarts.filter { now.timeIntervalSince($0) < 10 } + [now]
+            // Mais de 5 em 10 s = o próprio reinício está gerando avisos: só reinicia se parou.
+            if self.recentRestarts.count > 5 && self.engine?.isRunning == true {
+                self.refreshRouteInfo(); return
+            }
+            self.lastRestart = now
             self.restartIfRunning()
         }
         pendingRestart = work
